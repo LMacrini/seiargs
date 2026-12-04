@@ -22,7 +22,7 @@
         packages = [
           pkgs.caddy
           zig
-          # zig.zls
+          zig.zls
         ];
       };
     });
