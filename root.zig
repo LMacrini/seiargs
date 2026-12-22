@@ -9,6 +9,9 @@ pub const Token = union(enum) {
     positional: [:0]const u8,
 };
 
+/// This is a low-level API implementing the rules of `std.cli` that don't require knowledge of the `Args` struct.
+/// The intended usage is to call `Tokenizer.next` until a `Token.long` or `Token.short` expects a value,
+/// then to call `Tokenizer.value` to get the value.
 pub const Tokenizer = struct {
     state: union(enum) {
         none,
@@ -26,10 +29,27 @@ pub const Tokenizer = struct {
         UnexpectedValue,
     };
 
-    /// Call this at the start of argument processing and after each complete arg.
-    /// If you get a `Token.long` or `Token.short`, conditionally call `value` immediately afterword iff the option takes a value.
-    /// Returns `error.UnexpectedValue` if a `Token.long` argument included an "=" value, and `value` wasn't called.
-    /// Returns null at the end of the argv array.
+    /// Parses the next element of argv as the start of an argument.
+    /// The number of leading `'-'` characters and the tokenizer's state determine the type of returned token.
+    ///
+    /// When a `Token.long` is returned, any `"=<value>"` suffix of the argv element
+    /// will be saved in the tokenizer state as a pending value, not included in the returned token.
+    /// Calling `next` while there is a pending value results in `error.UnexpectedValue`.
+    /// See `Tokenizer.value`.
+    ///
+    /// After an argv element equal to `"--"` has been encountered, all following argv elements returned as `Token.positional` tokens without any special parsing.
+    /// The (first) `"--"` argv element itself is not returned.
+    ///
+    /// Returns `null` at the end of the argv array.
+    ///
+    /// The parsing rules are:
+    ///
+    /// 1. An element exactly equal to `"-"` is returned as a `Token.positional`.
+    /// 2. An element exactly equal to `"--"` causes every following element to be returned as `Token.positional` tokens, and these parsing rules otherwise no longer apply. In addition, any call to `Tokenizer.value` in this state is forbidden.
+    /// 3. An element matching the regex `"--[0-9A-Za-z][0-9A-Za-z-]*(=.*)?"` is returned as a `Token.long`, where the (possibly empty) string following any `=` becomes the pending value.
+    /// 4. An element matching the regex `"-[0-9A-Za-z]+"` is returned as a `Token.short`.
+    /// 5. An element otherwise starting with `"-"` results in `error.IllegalToken`.
+    /// 6. Otherwise, the element is returned as a `Token.positional`.
     pub fn next(t: *Tokenizer) NextError!?Token {
         sw: switch (t.state) {
             .value => return error.UnexpectedValue,
@@ -95,12 +115,13 @@ pub const Tokenizer = struct {
     }
 
     pub const ValueError = error{
-        IllegalToken,
         ExpectedValue,
     };
 
-    /// Call this if a `Token.long` or `Token.short` from `Tokenizer.next` takes a value.
-    /// Returns `error.ExpectedValue` at the end of the argv array.
+    /// If there is a pending value from `Tokenizer.next`, this function consumes and returns it.
+    /// If the tokenizer is in the special `"--"` state described in `Tokenizer.next`, calling this function is forbidden.
+    /// If the end of the argv array has been reached, returns `error.ExpectedValue`.
+    /// Otherwise, the next element of argv is returned without any other special parsing.
     pub fn value(t: *Tokenizer) ValueError![:0]const u8 {
         switch (t.state) {
             .value => |v| {
@@ -113,7 +134,7 @@ pub const Tokenizer = struct {
                 defer t.remaining_argv = t.remaining_argv[1..];
                 return t.remaining_argv[0];
             },
-            .positional_only => return error.IllegalToken,
+            .positional_only => unreachable,
         }
     }
 };
@@ -151,9 +172,6 @@ pub fn Config(Args: type) type {
     return struct {
         /// If null, the first arg will be used as the program name.
         prog: ?[]const u8 = null,
-        /// If true, the first argument will be treated as the program name when parsing and skipped.
-        /// Set to false for a positional argument to be able to recover it.
-        skip_first_arg: bool = true,
         /// Printed after the "Usage" line of the auto generated help text before the per-argument help.
         description: ?[]const u8 = null,
         /// see `ArgConfig`.
@@ -210,6 +228,7 @@ const ArgInfo = struct {
     }
 };
 
+// for generating exhaustive enum types from just the field names
 fn Enum(fields: []const []const u8) type {
     if (fields.len == 0)
         return enum {};
@@ -227,8 +246,8 @@ inline fn getArgInfo(Args: type, comptime config: Config(Args)) ArgInfo {
     comptime {
         const info = @typeInfo(Args).@"struct";
 
-        var named = true;
-        var positional_defaults = false;
+        var found_positional_arg_field = false;
+        var positional_arguments_have_defaults = false;
         var positional_start_idx: usize = info.field_names.len;
 
         var short_map: std.EnumMap(ShortName, [:0]const u8) = .{};
@@ -246,13 +265,20 @@ inline fn getArgInfo(Args: type, comptime config: Config(Args)) ArgInfo {
             if (mem.startsWith(u8, name, "--")) {
                 if (name.len == 2) @compileError("Invalid argument name: '--'");
                 if (mem.eql(u8, name[2..], "help")) @compileError("Argument uses reserved name '--help'");
-                if (!named) @compileError("Named argument fields must come before positional ones");
+                if (found_positional_arg_field) @compileError("Named argument fields must come before positional ones");
                 if (!validName(name[2..])) @compileError("Invalid argument name: '" ++ name ++ "'");
 
                 if (arg_conf.clear) |clear| {
                     const c = @tagName(clear);
-                    if (!mem.startsWith(u8, c, "--") or !validName(c[2..]))
+                    if (!mem.startsWith(u8, c, "--") or mem.eql(u8, c[2..], "help") or !validName(c[2..]))
                         @compileError("Invalid name '" ++ c ++ "' of clear option for argument '" ++ name ++ "'");
+
+                    // we could also make sure there are no duplicates within clear_names
+                    // but @Enum handles that for us with a good enough error message
+                    // and we are already doing a lot of comptime
+                    if (@hasField(Args, c)) {
+                        @compileError("Clear option for argument '" ++ c ++ "' has the same name as argument '" ++ c ++ "'");
+                    }
 
                     clear_names = clear_names ++ .{c};
                     clear_args = clear_args ++ .{name};
@@ -264,17 +290,17 @@ inline fn getArgInfo(Args: type, comptime config: Config(Args)) ArgInfo {
                     }
                 }
             } else {
-                if (named) {
-                    named = false;
+                if (!found_positional_arg_field) {
+                    found_positional_arg_field = true;
                     positional_start_idx = i;
                 }
                 if (!validName(name)) @compileError("Invalid argument name: '" ++ name ++ "'");
-                if (!has_default and positional_defaults) @compileError(
+                if (!has_default and positional_arguments_have_defaults) @compileError(
                     "Positional argument '" ++ name ++ "' has no default value but comes after positional arguments with default values",
                 );
                 if (arg_conf.short != null) @compileError("Short name is set for positional argument '" ++ name ++ "'");
                 if (arg_conf.clear != null) @compileError("Clear is set for positional argument '" ++ name ++ "'");
-                if (has_default) positional_defaults = true;
+                if (has_default) positional_arguments_have_defaults = true;
             }
 
             const clear_error = "Clear option is set for unsupported type '" ++ @typeName(T) ++ "' for argument '" ++ name ++ "'";
@@ -284,7 +310,7 @@ inline fn getArgInfo(Args: type, comptime config: Config(Args)) ArgInfo {
                 .@"enum" => |e| if (e.field_names.len == 0)
                     @compileError("Enum type for argument '" ++ name ++ "' has no fields")
                 else if (arg_conf.clear != null) @compileError(clear_error),
-                .bool => if (!named)
+                .bool => if (found_positional_arg_field)
                     @compileError("Positional argument '" ++ name ++ "' is boolean")
                 else if (default != false)
                     @compileError("Default value for boolean argument '" ++ name ++ "' is not false"),
@@ -303,7 +329,7 @@ inline fn getArgInfo(Args: type, comptime config: Config(Args)) ArgInfo {
                 },
                 .pointer => if (isAccumulator(T)) {
                     accumulator_args = accumulator_args ++ .{name};
-                    if (!named and i != info.field_names.len - 1)
+                    if (found_positional_arg_field and i != info.field_names.len - 1)
                         @compileError("Accumulated string argument '" ++ name ++ "' is not the last field");
                     const valid_default = if (default) |d| d.len == 0 else false;
                     if (!valid_default) @compileError("Default value for accumulated string argument '" ++ name ++ "' is not &.{}");
@@ -314,19 +340,7 @@ inline fn getArgInfo(Args: type, comptime config: Config(Args)) ArgInfo {
             }
         }
 
-        // we could also make sure there are no duplicates within clear_names
-        // but @Enum handles that for us with a good enough error message
-        // and we are already doing a lot of comptime
-        for (clear_names, clear_args) |clear, clear_arg| {
-            for (info.field_names[0..positional_start_idx]) |named_arg| {
-                if (mem.eql(u8, clear, named_arg)) {
-                    @compileError("Clear option for argument '" ++ clear_arg ++ "' has the same name as argument '" ++ named_arg ++ "'");
-                }
-            }
-        }
-
         const ClearEnum = Enum(clear_names);
-
         var clear_map: std.EnumMap(ClearEnum, [:0]const u8) = .{};
         for (clear_names, clear_args) |clear, arg| {
             clear_map.put(@field(ClearEnum, clear), arg);
@@ -376,9 +390,50 @@ fn DefinedArgStruct(Args: type) type {
     return @Struct(.auto, null, info.field_names, &@splat(Defined), &@splat(attrs));
 }
 
+pub const Diagnostic = union(enum) {
+    missing_value: struct {
+        argument: []const u8,
+    },
+    missing_argument: []const u8,
+    unexpected_value: []const u8,
+    illegal_token: []const u8,
+    unknown_short_argument: u8,
+    unknown_argument: []const u8,
+    invalid_short_in_group: struct {
+        argument: u8,
+        group: []const u8,
+    },
+    failed_to_parse: []const u8,
+    unknown_value: []const u8,
+    too_many_arguments,
+
+    pub fn format(d: Diagnostic, w: *Writer) Writer.Error!void {
+        switch (d) {
+            .missing_value => |m| try w.print("Missing value for argument {q}", .{m.argument}),
+            .missing_argument => |a| try w.print("Argument {q} not specified", .{a}),
+            .unexpected_value => |v| try w.print("Unexpected value {q}", .{v}),
+            .illegal_token => |t| try w.print("Illegal token {q}", .{t}),
+            .unknown_short_argument => |a| try w.print("Unknown short argument \"-{c}\"", .{a}),
+            .unknown_argument => |a| try w.print("Unknown argument {q}", .{a}),
+            .invalid_short_in_group => |c| try w.print("Invalid short argument \"{c}\" in group {q}", .{ c.argument, c.group }),
+            .failed_to_parse => |v| try w.print("Failed to parse value {q}", .{v}),
+            .unknown_value => |v| try w.print("Unknown value {q}", .{v}),
+            .too_many_arguments => try w.print("Too many arguments", .{}),
+        }
+    }
+};
+
 pub const Error = Allocator.Error || error{
     HelpRequested,
     IncorrectUsage,
+};
+
+pub const ParseOptions = struct {
+    /// Only written to when `error.IncorrectUsage` is returned.
+    diagnostic: ?*Diagnostic = null,
+    /// By default, the first argument will be treated as the program name when parsing and skipped.
+    /// Set to false to prevent this.
+    skip_first_arg: bool = true,
 };
 
 /// Parse command line arguments.
@@ -412,6 +467,7 @@ pub fn parse(
     Args: type,
     comptime config: Config(Args),
     argv: []const [:0]const u8,
+    opts: ParseOptions,
 ) Error!Args {
     const info = getArgInfo(Args, config);
 
@@ -427,61 +483,85 @@ pub fn parse(
         }
     }
 
+    const adjusted_argv = if (!opts.skip_first_arg)
+        argv
+    else if (argv.len > 0)
+        argv[1..]
+    else {
+        if (opts.diagnostic) |d| {
+            d.* = .{ .missing_argument = "argv0" };
+        }
+        return error.IncorrectUsage;
+    };
+
+    var t: Tokenizer = .init(adjusted_argv);
     var positional_idx: usize = 0;
-    var t: Tokenizer = .init(argv);
 
-    if (config.skip_first_arg) {
-        _ = t.value() catch |err| switch (err) {
-            error.ExpectedValue => return error.IncorrectUsage,
-            error.IllegalToken => unreachable, // can only trigger if the tokenizer is in positional_only mode
+    while (t.next() catch |err| {
+        if (opts.diagnostic) |d| switch (err) {
+            error.IllegalToken => d.* = .{ .illegal_token = t.remaining_argv[0] },
+            error.UnexpectedValue => d.* = .{ .unexpected_value = t.state.value },
         };
-    }
-
-    while (t.next() catch return error.IncorrectUsage) |token| {
+        return error.IncorrectUsage;
+    }) |token| {
         sw: switch (token) {
-            .short => |short| {
-                if (short.len == 2) {
-                    // unreachable is guaranteed because the tokenizer guarantees that the shorts have valid names
-                    const short_enum = std.meta.stringToEnum(ShortName, short[1..2]) orelse unreachable;
+            .short => |short_arguments| {
+                if (short_arguments.len == 2) {
+                    // unreachable is guaranteed because the tokenizer guarantees that the short arguments have valid names
+                    const short_name = std.meta.stringToEnum(ShortName, short_arguments[1..2]) orelse unreachable;
                     continue :sw .{
-                        .long = info.short_map.get(short_enum) orelse
-                            return error.IncorrectUsage,
+                        .long = info.short_map.get(short_name) orelse {
+                            if (opts.diagnostic) |d| {
+                                d.* = .{ .unknown_short_argument = short_arguments[1] };
+                            }
+                            return error.IncorrectUsage;
+                        },
                     };
                 }
 
-                for (short[1..]) |char| {
-                    const short_enum = std.meta.stringToEnum(ShortName, &.{char}) orelse unreachable;
-                    const long_name = info.short_map.get(short_enum) orelse
+                for (short_arguments[1..]) |short_argument| {
+                    const short_name = std.meta.stringToEnum(ShortName, &.{short_argument}) orelse unreachable;
+                    const long_name_str = info.short_map.get(short_name) orelse {
+                        if (opts.diagnostic) |d| {
+                            d.* = .{ .unknown_short_argument = short_argument };
+                        }
                         return error.IncorrectUsage;
-                    const long_enum = std.meta.stringToEnum(info.NamedFieldEnum, long_name) orelse unreachable;
-                    switch (long_enum) {
-                        inline else => |comptime_long| {
-                            const arg = @tagName(comptime_long);
-                            if (@FieldType(Args, arg) != bool) {
+                    };
+                    const long_name_enum = std.meta.stringToEnum(info.NamedFieldEnum, long_name_str) orelse unreachable;
+                    switch (long_name_enum) {
+                        inline else => |comptime_long_name_enum| {
+                            const long_name = @tagName(comptime_long_name_enum);
+                            if (@FieldType(Args, long_name) != bool) {
+                                if (opts.diagnostic) |d| {
+                                    d.* = .{ .invalid_short_in_group = .{
+                                        .argument = short_argument,
+                                        .group = short_arguments,
+                                    } };
+                                }
                                 return error.IncorrectUsage;
                             }
-                            @field(result, arg) = true;
+                            @field(result, long_name) = true;
                         },
                     }
                 }
             },
-            .long => |long_str| {
-                if (mem.eql(u8, long_str, "--help")) {
+            .long => |long_name_str| {
+                if (mem.eql(u8, long_name_str, "--help")) {
                     return error.HelpRequested;
                 }
 
-                if (std.meta.stringToEnum(info.ClearEnum, long_str)) |clear_enum| {
+                if (std.meta.stringToEnum(info.ClearEnum, long_name_str)) |clear_enum| {
                     const clear_map = info.clearMap(info.ClearEnum);
                     switch (clear_enum) {
                         inline else => |comptime_clear| {
-                            const arg = comptime clear_map.getAssertContains(comptime_clear);
-                            const Type = @FieldType(Args, arg);
+                            const cleared_argument_name = comptime clear_map.getAssertContains(comptime_clear);
+                            const Type = @FieldType(Args, cleared_argument_name);
 
                             switch (@typeInfo(Type)) {
-                                .bool => @field(result, arg) = false,
-                                .optional => @field(result, arg) = null,
+                                .bool => @field(result, cleared_argument_name) = false,
+                                .optional => @field(result, cleared_argument_name) = null,
                                 // can only be an accumulator
-                                .pointer => @field(accumulator_arg_lists, arg).clearRetainingCapacity(),
+                                .pointer => @field(accumulator_arg_lists, cleared_argument_name).clearRetainingCapacity(),
                                 else => comptime unreachable,
                             }
                         },
@@ -489,128 +569,184 @@ pub fn parse(
                     break :sw;
                 }
 
-                const long = std.meta.stringToEnum(info.NamedFieldEnum, long_str) orelse
+                const long_name_enum = std.meta.stringToEnum(info.NamedFieldEnum, long_name_str) orelse {
+                    if (opts.diagnostic) |d| {
+                        d.* = .{ .unknown_argument = long_name_str };
+                    }
                     return error.IncorrectUsage;
-                switch (long) {
-                    inline else => |comptime_long| {
-                        const arg = @tagName(comptime_long);
-                        const Type = @FieldType(Args, arg);
+                };
+                switch (long_name_enum) {
+                    inline else => |comptime_long_name_enum| {
+                        const argument_name = @tagName(comptime_long_name_enum);
+                        const Type = @FieldType(Args, argument_name);
 
-                        // the error.IllegalToken path could be marked unreachable on every call
-                        // to t.value()
+                        if (Type == bool) {
+                            @field(result, argument_name) = true;
+                            // bools must have a default so no need to say the argument is defined
+                            break :sw;
+                        }
+
+                        const value = t.value() catch {
+                            if (opts.diagnostic) |d| {
+                                d.* = .{ .missing_value = .{ .argument = argument_name } };
+                            }
+                            return error.IncorrectUsage;
+                        };
+
                         switch (@typeInfo(Type)) {
-                            .bool => @field(result, arg) = true,
-                            .int => {
-                                const value = t.value() catch return error.IncorrectUsage;
-                                @field(result, arg) = std.fmt.parseInt(Type, value, 0) catch
-                                    return error.IncorrectUsage;
+                            .int => @field(result, argument_name) = std.fmt.parseInt(Type, value, 0) catch {
+                                if (opts.diagnostic) |d| {
+                                    d.* = .{ .failed_to_parse = value };
+                                }
+                                return error.IncorrectUsage;
                             },
-                            .float => {
-                                const value = t.value() catch return error.IncorrectUsage;
-                                @field(result, arg) = std.fmt.parseFloat(Type, value) catch
-                                    return error.IncorrectUsage;
+                            .float => @field(result, argument_name) = std.fmt.parseFloat(Type, value) catch {
+                                if (opts.diagnostic) |d| {
+                                    d.* = .{ .failed_to_parse = value };
+                                }
+                                return error.IncorrectUsage;
                             },
-                            .@"enum" => {
-                                const value = t.value() catch return error.IncorrectUsage;
-                                @field(result, arg) = std.meta.stringToEnum(Type, value) orelse
-                                    return error.IncorrectUsage;
+                            .@"enum" => @field(result, argument_name) = std.meta.stringToEnum(Type, value) orelse {
+                                if (opts.diagnostic) |d| {
+                                    d.* = .{ .unknown_value = value };
+                                }
+                                return error.IncorrectUsage;
                             },
                             .pointer => if (isAccumulator(Type)) {
-                                const value = t.value() catch return error.IncorrectUsage;
-                                try @field(accumulator_arg_lists, arg).append(arena, value);
+                                try @field(accumulator_arg_lists, argument_name).append(arena, value);
                             } else {
-                                @field(result, arg) = t.value() catch return error.IncorrectUsage;
+                                @field(result, argument_name) = value;
                             },
                             .optional => |o| {
                                 switch (@typeInfo(o.child)) {
-                                    .int => {
-                                        const value = t.value() catch return error.IncorrectUsage;
-                                        @field(result, arg) = std.fmt.parseInt(o.child, value, 0) catch
-                                            return error.IncorrectUsage;
+                                    .int => @field(result, argument_name) = std.fmt.parseInt(o.child, value, 0) catch {
+                                        if (opts.diagnostic) |d| {
+                                            d.* = .{ .failed_to_parse = value };
+                                        }
+                                        return error.IncorrectUsage;
                                     },
-                                    .float => {
-                                        const value = t.value() catch return error.IncorrectUsage;
-                                        @field(result, arg) = std.fmt.parseFloat(o.child, value) catch
-                                            return error.IncorrectUsage;
+                                    .float => @field(result, argument_name) = std.fmt.parseFloat(o.child, value) catch {
+                                        if (opts.diagnostic) |d| {
+                                            d.* = .{ .failed_to_parse = value };
+                                        }
+                                        return error.IncorrectUsage;
                                     },
-                                    .@"enum" => {
-                                        const value = t.value() catch return error.IncorrectUsage;
-                                        @field(result, arg) = std.meta.stringToEnum(o.child, value) orelse
-                                            return error.IncorrectUsage;
+                                    .@"enum" => @field(result, argument_name) = std.meta.stringToEnum(o.child, value) orelse {
+                                        if (opts.diagnostic) |d| {
+                                            d.* = .{ .unknown_value = value };
+                                        }
+                                        return error.IncorrectUsage;
                                     },
-                                    .pointer => @field(result, arg) = t.value() catch return error.IncorrectUsage,
+                                    .pointer => @field(result, argument_name) = value,
                                     else => comptime unreachable,
                                 }
                             },
                             else => comptime unreachable,
                         }
-                        @field(defined, arg) = .defined;
+                        @field(defined, argument_name) = .defined;
                     },
                 }
             },
             .positional => |value| if (info.positional_args.len > 0) {
                 switch (positional_idx) {
                     inline 0...info.positional_args.len - 1 => |i| {
-                        const arg = info.positional_args[i];
-                        const Type = @FieldType(Args, arg);
+                        const argument_name = info.positional_args[i];
+                        const Type = @FieldType(Args, argument_name);
 
                         switch (@typeInfo(Type)) {
                             .int => {
-                                @field(result, arg) = std.fmt.parseInt(Type, value, 0) catch
+                                @field(result, argument_name) = std.fmt.parseInt(Type, value, 0) catch {
+                                    if (opts.diagnostic) |d| {
+                                        d.* = .{ .failed_to_parse = value };
+                                    }
                                     return error.IncorrectUsage;
+                                };
                             },
                             .float => {
-                                @field(result, arg) = std.fmt.parseFloat(Type, value) catch
+                                @field(result, argument_name) = std.fmt.parseFloat(Type, value) catch {
+                                    if (opts.diagnostic) |d| {
+                                        d.* = .{ .failed_to_parse = value };
+                                    }
                                     return error.IncorrectUsage;
+                                };
                             },
                             .@"enum" => {
-                                @field(result, arg) = std.meta.stringToEnum(Type, value) orelse
+                                @field(result, argument_name) = std.meta.stringToEnum(Type, value) orelse {
+                                    if (opts.diagnostic) |d| {
+                                        d.* = .{ .unknown_value = value };
+                                    }
                                     return error.IncorrectUsage;
+                                };
                             },
                             .pointer => if (isAccumulator(Type))
-                                try @field(accumulator_arg_lists, arg).append(arena, value)
+                                try @field(accumulator_arg_lists, argument_name).append(arena, value)
                             else {
-                                @field(result, arg) = value;
+                                @field(result, argument_name) = value;
                             },
                             .optional => |o| switch (@typeInfo(o.child)) {
                                 .int => {
-                                    @field(result, arg) = std.fmt.parseInt(o.child, value, 0) catch
+                                    @field(result, argument_name) = std.fmt.parseInt(o.child, value, 0) catch {
+                                        if (opts.diagnostic) |d| {
+                                            d.* = .{ .failed_to_parse = value };
+                                        }
                                         return error.IncorrectUsage;
+                                    };
                                 },
                                 .float => {
-                                    @field(result, arg) = std.fmt.parseFloat(o.child, value) catch
+                                    @field(result, argument_name) = std.fmt.parseFloat(o.child, value) catch {
+                                        if (opts.diagnostic) |d| {
+                                            d.* = .{ .failed_to_parse = value };
+                                        }
                                         return error.IncorrectUsage;
+                                    };
                                 },
                                 .@"enum" => {
-                                    @field(result, arg) = std.meta.stringToEnum(o.child, value) orelse
+                                    @field(result, argument_name) = std.meta.stringToEnum(o.child, value) orelse {
+                                        if (opts.diagnostic) |d| {
+                                            d.* = .{ .unknown_value = d };
+                                        }
                                         return error.IncorrectUsage;
+                                    };
                                 },
-                                .pointer => @field(result, arg) = value,
+                                .pointer => @field(result, argument_name) = value,
                                 else => comptime unreachable,
                             },
                             else => comptime unreachable,
                         }
-                        @field(defined, arg) = .defined;
+                        @field(defined, argument_name) = .defined;
 
                         if (!isAccumulator(Type)) {
                             positional_idx += 1;
                         }
                     },
-                    info.positional_args.len => return error.IncorrectUsage,
+                    info.positional_args.len => {
+                        if (opts.diagnostic) |d| {
+                            d.* = .too_many_arguments;
+                        }
+                        return error.IncorrectUsage;
+                    },
                     else => unreachable,
                 }
-            } else return error.IncorrectUsage,
+            } else {
+                if (opts.diagnostic) |d| {
+                    d.* = .{ .unknown_argument = value };
+                }
+                return error.IncorrectUsage;
+            },
+        }
+    }
+
+    inline for (info.field_names) |arg| {
+        if (@field(defined, arg) == .undefined) {
+            if (opts.diagnostic) |d| {
+                d.* = .{ .missing_argument = arg };
+            }
+            return error.IncorrectUsage;
         }
     }
 
     inline for (@typeInfo(info.AccumulatorArgLists).@"struct".field_names) |arg| {
         @field(result, arg) = try @field(accumulator_arg_lists, arg).toOwnedSlice(arena);
-    }
-
-    inline for (info.field_names) |arg| {
-        if (@field(defined, arg) == .undefined) {
-            return error.IncorrectUsage;
-        }
     }
 
     return result;
@@ -635,11 +771,22 @@ pub fn printUsage(writer: *Writer, Args: type, comptime config: Config(Args), ex
     try writer.print("Usage: {s}", .{config.prog orelse exe_name});
 
     if (info.named_args.len > 0) {
-        try writer.print(" [OPTIONS]", .{});
+        try writer.print(" [options]", .{});
     }
 
-    if (info.positional_args.len > 0) {
-        try writer.print(" [ARGS]", .{});
+    inline for (info.positional_args, info.named_args.len..) |positional_arg, i| {
+        const is_optional = info.field_attrs[i].default_value_ptr != null;
+        try writer.print(" ", .{});
+        if (is_optional) {
+            try writer.print("[", .{});
+        }
+        try writer.print("{s}", .{positional_arg});
+        if (isAccumulator(@FieldType(Args, positional_arg))) {
+            try writer.print("...", .{});
+        }
+        if (is_optional) {
+            try writer.print("]", .{});
+        }
     }
 
     try writer.print("\n\n", .{});
@@ -649,7 +796,7 @@ pub fn printUsage(writer: *Writer, Args: type, comptime config: Config(Args), ex
     }
 
     if (info.named_args.len > 0) {
-        try writer.print("OPTIONS:\n", .{});
+        try writer.print("Options:\n", .{});
     }
     inline for (info.named_args, 0..) |option, i| {
         const conf = @field(config.args, option);
@@ -657,11 +804,11 @@ pub fn printUsage(writer: *Writer, Args: type, comptime config: Config(Args), ex
 
         try writer.print("  ", .{});
 
-        if (conf.short) |short| {
-            try writer.print("-{t}, ", .{short});
-        }
-
         try writer.print("{s}", .{option});
+
+        if (conf.short) |short| {
+            try writer.print(", -{t}", .{short});
+        }
 
         switch (@typeInfo(Type)) {
             .int => try writer.print(" <int>", .{}),
@@ -698,21 +845,20 @@ pub fn printUsage(writer: *Writer, Args: type, comptime config: Config(Args), ex
             }
         }
 
-        if (Type == bool) {
-            if (@field(config.args, option).clear) |clear| {
-                try writer.print("    Default: {t}\n", .{clear});
-            }
-        } else if (!isAccumulator(Type)) {
+        if (isAccumulator(Type)) {
+            try writer.print("    Can be specified multiple times\n", .{});
+        } else if (Type != bool and @typeInfo(Type) != .optional) {
             if (info.field_attrs[i].defaultValue(Type)) |default| {
                 try writer.print("    Default: ", .{});
                 switch (@typeInfo(Type)) {
                     .int, .float => try writer.print("{}", .{default}),
                     .pointer => try writer.print("{q}", .{default}),
                     .@"enum" => try writer.print("'{t}'", .{default}),
-                    .optional => try writer.print("null", .{}),
                     else => comptime unreachable,
                 }
                 try writer.print("\n", .{});
+            } else {
+                try writer.print("    Required\n", .{});
             }
         }
 
@@ -720,7 +866,7 @@ pub fn printUsage(writer: *Writer, Args: type, comptime config: Config(Args), ex
     }
 
     if (info.positional_args.len > 0) {
-        try writer.print("ARGS:\n", .{});
+        try writer.print("Arguments:\n", .{});
     }
     inline for (info.positional_args, info.named_args.len..) |arg, i| {
         const conf = @field(config.args, arg);
@@ -729,7 +875,7 @@ pub fn printUsage(writer: *Writer, Args: type, comptime config: Config(Args), ex
         const is_accumulator = isAccumulator(Type);
 
         if (is_accumulator) {
-            try writer.print("  ...{s}\n", .{arg});
+            try writer.print("  {s}...\n", .{arg});
         } else {
             try writer.print("  {s}: ", .{arg});
             switch (@typeInfo(Type)) {
@@ -756,57 +902,23 @@ pub fn printUsage(writer: *Writer, Args: type, comptime config: Config(Args), ex
             }
         }
 
-        if (!is_accumulator) if (info.field_attrs[i].defaultValue(Type)) |default| {
-            try writer.print("    Default: ", .{});
-            switch (@typeInfo(Type)) {
-                .int, .float => try writer.print("{}", .{default}),
-                .pointer => try writer.print("{q}", .{default}),
-                .@"enum" => try writer.print("{t}", .{default}),
-                .optional => try writer.print("null", .{}),
-                else => comptime unreachable,
+        if (!is_accumulator and @typeInfo(Type) != .optional) {
+            if (info.field_attrs[i].defaultValue(Type)) |default| {
+                try writer.print("    Default: ", .{});
+                switch (@typeInfo(Type)) {
+                    .int, .float => try writer.print("{}", .{default}),
+                    .pointer => try writer.print("{q}", .{default}),
+                    .@"enum" => try writer.print("{t}", .{default}),
+                    else => comptime unreachable,
+                }
+                try writer.print("\n", .{});
+            } else {
+                try writer.print("    Required\n", .{});
             }
-            try writer.print("\n", .{});
-        };
+        }
 
         try writer.print("\n", .{});
     }
-}
-
-fn ArgStringStruct(Args: type) type {
-    const info = @typeInfo(Args).@"struct";
-    return @Struct(.auto, null, info.field_names, &@splat(?[:0]const u8), &@splat(.{}));
-}
-
-fn getAccumulatorStrings(arena: Allocator, args: anytype) Allocator.Error![]const [:0]const u8 {
-    const info = @typeInfo(@TypeOf(args)).@"struct";
-
-    var value_count: usize = 0;
-
-    inline for (info.field_names, info.field_types) |arg, T| {
-        if (isAccumulator(T)) {
-            value_count += @field(args, arg).len;
-        }
-    }
-
-    var out: std.ArrayList([:0]const u8) = try .initCapacity(arena, value_count);
-
-    inline for (info.field_names, info.field_types) |arg, T| {
-        if (isAccumulator(T)) {
-            for (@field(args, arg)) |value| {
-                var aw: Writer.Allocating = .init(arena);
-
-                if (comptime mem.startsWith(u8, arg, "--")) {
-                    aw.writer.print("{s}=", .{arg}) catch return error.OutOfMemory;
-                }
-
-                aw.writer.print("{s}", .{value}) catch return error.OutOfMemory;
-
-                out.appendAssumeCapacity(try aw.toOwnedSliceSentinel(0));
-            }
-        }
-    }
-
-    return try out.toOwnedSlice(arena);
 }
 
 // checks if a value is equal to the default value of an argument
@@ -816,44 +928,51 @@ fn eqlDefault(T: type, value: T, comptime default: T) bool {
         .bool => return !value,
         .int, .float, .@"enum" => return value == default,
         .optional => return value == null,
-        .pointer => if (default.len == 0)
-            return value.len == 0
+        .pointer => return if (isAccumulator(T))
+            value.len == 0
         else
-            return mem.eql(u8, value, default),
+            mem.eql(u8, value, default),
         else => comptime unreachable,
     }
 }
 
-fn appendArg(arena: Allocator, list: *std.ArrayList([:0]const u8), value: anytype, comptime maybe_arg: ?[:0]const u8) Allocator.Error!void {
+fn appendArg(
+    arena: Allocator,
+    list: *std.ArrayList([:0]const u8),
+    value: anytype,
+    // `null` for positional arguments
+    comptime maybe_arg_name: ?[:0]const u8,
+) Allocator.Error!void {
     const T = @TypeOf(value);
 
     if (isAccumulator(T)) {
-        if (maybe_arg) |arg| {
+        if (maybe_arg_name) |name| {
             for (value) |slice| {
-                const with_sentinel = try arena.printSentinel("{s}={s}", .{ arg, slice }, 0);
-                list.appendAssumeCapacity(with_sentinel);
+                const null_terminated = try arena.printSentinel("{s}={s}", .{ name, slice }, 0);
+                try list.append(arena, null_terminated);
             }
         } else if (T == []const [:0]const u8) {
-            list.appendSliceAssumeCapacity(value);
+            try list.appendSlice(arena, value);
         } else {
-            for (value) |slice| {
-                const with_sentinel = try arena.dupeSentinel(u8, slice, 0);
-                list.appendAssumeCapacity(with_sentinel);
+            // add null terminator to strings in an accumulator that contains non null terminated strings
+            for (value) |string| {
+                const null_terminated = try arena.dupeSentinel(u8, string, 0);
+                try list.append(arena, null_terminated);
             }
         }
 
         return;
     }
 
-    // this function will only be called when value is true
     if (T == bool) {
-        list.appendAssumeCapacity(maybe_arg orelse comptime unreachable);
+        std.debug.assert(value);
+        try list.append(arena, maybe_arg_name orelse comptime unreachable);
         return;
     }
 
     var aw: Writer.Allocating = .init(arena);
-    if (maybe_arg) |arg| {
-        aw.writer.print("{s}=", .{arg}) catch return error.OutOfMemory;
+    if (maybe_arg_name) |name| {
+        aw.writer.print("{s}=", .{name}) catch return error.OutOfMemory;
     }
 
     switch (@typeInfo(T)) {
@@ -870,12 +989,12 @@ fn appendArg(arena: Allocator, list: *std.ArrayList([:0]const u8), value: anytyp
     }
 
     const str = try aw.toOwnedSliceSentinel(0);
-    list.appendAssumeCapacity(str);
+    try list.append(arena, str);
 }
 
 pub const ArgStringError = Allocator.Error || error{
-    /// Returned if the passed in args have a state that is
-    /// impossible to get from raw args.
+    /// Returned if a positional argument has a non-default value following an optional positional argument with a `null` value.
+    /// Such a a state is not possible to represent in an arg string.
     InvalidState,
 };
 
@@ -884,80 +1003,64 @@ pub fn getArgStrings(arena: Allocator, argv0: [:0]const u8, args: anytype) ArgSt
     const Args = @TypeOf(args);
     const info = @typeInfo(Args).@"struct";
 
-    comptime var past_first_positional = false;
-    var stop_positionals: ?usize = null;
+    comptime var past_last_named = false;
+    var stop_positionals = false;
 
-    var arg_string_count: usize = 1; // first is argv0
-    inline for (info.field_names, info.field_attrs, info.field_types, 0..) |arg, attrs, T, i| {
-        if (!past_first_positional and !comptime mem.startsWith(u8, arg, "--")) {
-            arg_string_count += 1;
-            past_first_positional = true;
+    comptime var at_positional_defaults = false;
+    var positional_cutoff: ?usize = null;
+
+    var list: std.ArrayList([:0]const u8) = .empty;
+    try list.append(arena, argv0);
+
+    inline for (info.field_names, info.field_attrs, info.field_types) |arg_name, attrs, T| {
+        if (!past_last_named and !comptime mem.startsWith(u8, arg_name, "--")) {
+            // the '--' pseudo argument
+            try list.append(arena, "--");
+            past_last_named = true;
         }
 
-        if (isAccumulator(T)) {
-            const acc_len = @field(args, arg).len;
-            if (stop_positionals != null and acc_len != 0) {
-                return error.InvalidState;
-            }
-            arg_string_count += acc_len;
-        } else if (attrs.defaultValue(T)) |default| {
-            const value = @field(args, arg);
-            if (past_first_positional) {
-                if (stop_positionals != null and !eqlDefault(T, value, default)) {
-                    return error.InvalidState;
-                } else if (@typeInfo(T) != .optional or !eqlDefault(T, value, default)) {
-                    arg_string_count += 1;
-                } else {
-                    stop_positionals = i;
-                }
-            } else {
-                if (!eqlDefault(T, value, default)) {
-                    arg_string_count += 1;
-                }
-            }
-        } else {
-            arg_string_count += 1;
-        }
-    }
-
-    var list: std.ArrayList([:0]const u8) = try .initCapacity(arena, arg_string_count);
-    list.appendAssumeCapacity(argv0);
-
-    past_first_positional = false;
-
-    inline for (info.field_names, info.field_attrs, info.field_types, 0..) |arg, attrs, T, i| {
-        if (!past_first_positional and !comptime mem.startsWith(u8, arg, "--")) {
-            list.appendAssumeCapacity("--");
-            past_first_positional = true;
-        }
-
-        const value = @field(args, arg);
-
+        const value = @field(args, arg_name);
         if (attrs.defaultValue(T)) |default| {
-            if (past_first_positional) {
-                if (stop_positionals) |idx| {
-                    if (i >= idx) break;
+            if (past_last_named) {
+                if (!at_positional_defaults) {
+                    positional_cutoff = list.items.len;
+                    at_positional_defaults = true;
                 }
-                try appendArg(arena, &list, value, null);
-            } else {
-                if (!eqlDefault(T, value, default)) {
-                    try appendArg(arena, &list, value, arg);
+
+                if (stop_positionals and !eqlDefault(T, value, default)) {
+                    return error.InvalidState;
+                } else if (@typeInfo(T) == .optional and eqlDefault(T, value, default)) {
+                    stop_positionals = true;
+                } else if (!stop_positionals) {
+                    try appendArg(arena, &list, value, null);
+                    if (!eqlDefault(T, value, default)) {
+                        positional_cutoff = list.items.len;
+                    }
                 }
+            } else if (!eqlDefault(T, value, default)) {
+                try appendArg(arena, &list, value, arg_name);
             }
-        } else if (past_first_positional) {
+        } else if (past_last_named) {
             try appendArg(arena, &list, value, null);
         } else {
-            try appendArg(arena, &list, value, arg);
+            try appendArg(arena, &list, value, arg_name);
         }
     }
 
-    return list.items;
+    if (positional_cutoff) |len| {
+        list.items.len = len;
+    }
+
+    return try list.toOwnedSlice(arena);
 }
 
 pub fn fromInit(init: *const std.process.Init, Args: type, config: Config(Args)) Args {
     const arena = init.arena.allocator();
     const argv = init.minimal.args.toSlice(arena) catch std.process.fatal("Out of memory", .{});
-    return parse(arena, Args, config, argv) catch |err| {
+    var diagnostic: Diagnostic = undefined;
+    return parse(arena, Args, config, argv, .{
+        .diagnostic = &diagnostic,
+    }) catch |err| {
         const exit_code: u8 = switch (err) {
             error.HelpRequested => 0,
             error.IncorrectUsage => 1,
@@ -972,7 +1075,21 @@ pub fn fromInit(init: *const std.process.Init, Args: type, config: Config(Args))
         var stderr = init.io.lockStderr(&buf, null) catch |err2| switch (err2) {
             error.Canceled => unreachable,
         };
-        printUsage(&stderr.file_writer.interface, Args, config, argv[0]) catch {};
+        const terminal = stderr.terminal();
+        if (argv.len > 0) {
+            printUsage(terminal.writer, Args, config, argv[0]) catch {};
+        }
+        if (err == error.IncorrectUsage) {
+            terminal.setColor(.bold) catch {};
+            terminal.setColor(.red) catch {};
+            terminal.writer.print("error", .{}) catch {};
+            terminal.setColor(.reset) catch {};
+            terminal.setColor(.dim) catch {};
+            terminal.setColor(.bold) catch {};
+            terminal.writer.print(": ", .{}) catch {};
+            terminal.setColor(.reset) catch {};
+            terminal.writer.print("{f}\n", .{diagnostic}) catch {};
+        }
         init.io.unlockStderr();
 
         std.process.exit(exit_code);
@@ -986,93 +1103,50 @@ test parse {
     defer arena.deinit();
 
     const Args = struct {
-        @"--one": bool = false,
-        @"--two": enum { bar, baz },
-        @"--three": []const u8,
-        @"--four": u64,
-        @"--five": ?u64 = null,
-        @"--six": bool = false,
-        @"--seven": bool = false,
-        @"--eight": bool = false,
-        @"--unspecified": []const u8 = "unspecified",
-        @"--accumulator": []const [:0]const u8 = &.{},
-        one: u32,
-        two: enum { bar, baz },
-        three: ?[]const u8 = null,
-        accumulator: []const []const u8 = &.{},
+        @"--output": [:0]const u8 = "-",
+        @"--format": enum { json, csv },
+        @"--verbose": bool = false,
+        input: []const u8,
+        @"additional-inputs": []const []const u8 = &.{},
     };
 
     const config: Config(Args) = .{
-        .prog = "test",
-        .skip_first_arg = false,
-        .description =
-        \\foo
-        \\bar
-        ,
+        .description = "performs a task",
         .args = .{
-            .@"--four" = .{ .short = .f },
-            .@"--six" = .{
-                .short = .s,
-                .clear = .@"--no-six",
+            .@"--output" = .{
+                .description = "default is stdout",
+                .short = .o,
             },
-            .@"--seven" = .{
-                .short = .S,
-                .description =
-                \\description for
-                \\argument seven
-                ,
-            },
-            .@"--eight" = .{ .short = .e },
-            .@"--accumulator" = .{
-                .short = .a,
-                .clear = .@"--reset-accumulator",
+            .@"--verbose" = .{
+                .clear = .@"--quiet",
             },
         },
     };
 
-    const args = try parse(
-        arena.allocator(),
-        Args,
-        config,
-        &.{
-            "--one",
-            "-se",
-            "--two=bar",
-            "10",
-            "--three",
-            "foo",
-            "-f",
-            "100",
-            "baz",
-            "abc",
-            "def",
-            "--no-six",
-            "ghi",
-            "--accumulator=a",
-            "--reset-accumulator",
-            "-a",
-            "b",
-            "-a",
-            "c",
-        },
-    );
+    var diagnostic: Diagnostic = undefined;
+    const args = try parse(arena.allocator(), Args, config, &.{
+        "exe",
+        "--format=json",
+        "<input>",
+        "-o",
+        "outfile",
+        "additional input 1",
+        "--verbose",
+        "additional input 2",
+        "--quiet",
+    }, .{ .diagnostic = &diagnostic });
 
     const expected: Args = .{
-        .@"--one" = true,
-        .@"--two" = .bar,
-        .@"--three" = "foo",
-        .@"--four" = 100,
-        .@"--five" = null,
-        .@"--six" = false,
-        .@"--seven" = false,
-        .@"--eight" = true,
-        .@"--unspecified" = "unspecified",
-        .@"--accumulator" = &.{ "b", "c" },
-        .one = 10,
-        .two = .baz,
-        .three = "abc",
-        .accumulator = &.{ "def", "ghi" },
+        .@"--output" = "outfile",
+        .@"--format" = .json,
+        .@"--verbose" = false,
+        .input = "<input>",
+        .@"additional-inputs" = &.{
+            "additional input 1",
+            "additional input 2",
+        },
     };
+
     try testing.expectEqualDeep(expected, args);
 }
 
@@ -1081,97 +1155,54 @@ test printUsage {
     defer arena.deinit();
 
     const Args = struct {
-        @"--one": bool = false,
-        @"--two": enum { bar, baz },
-        @"--three": []const u8,
-        @"--four": u64,
-        @"--five": ?u64 = null,
-        @"--six": bool = false,
-        @"--seven": bool = false,
-        @"--eight": bool = false,
-        @"--unspecified": []const u8 = "unspecified",
-        @"--accumulator": []const [:0]const u8 = &.{},
-        one: u32,
-        two: enum { bar, baz },
-        three: ?[]const u8 = null,
-        accumulator: []const []const u8 = &.{},
+        @"--output": [:0]const u8 = "-",
+        @"--format": enum { json, csv },
+        @"--verbose": bool = false,
+        input: []const u8,
+        @"additional-inputs": []const []const u8 = &.{},
     };
 
     const config: Config(Args) = .{
-        .prog = "test",
-        .skip_first_arg = false,
-        .description =
-        \\foo
-        \\bar
-        ,
+        .description = "performs a task",
         .args = .{
-            .@"--four" = .{ .short = .f },
-            .@"--six" = .{
-                .short = .s,
-                .clear = .@"--no-six",
+            .@"--output" = .{
+                .description = "default is stdout",
+                .short = .o,
             },
-            .@"--seven" = .{
-                .short = .S,
-                .description =
-                \\description for
-                \\argument seven
-                ,
-            },
-            .@"--eight" = .{ .short = .e },
-            .@"--accumulator" = .{
-                .short = .a,
-                .clear = .@"--reset-accumulator",
+            .@"--verbose" = .{
+                .clear = .@"--quiet",
             },
         },
     };
 
     var help_writer: Writer.Allocating = .init(arena.allocator());
-    try printUsage(&help_writer.writer, Args, config, &.{});
+    try printUsage(&help_writer.writer, Args, config, "exe");
 
     try testing.expectEqualStrings(
-        \\Usage: test [OPTIONS] [ARGS]
+        \\Usage: exe [options] input [additional-inputs...]
         \\
-        \\foo
-        \\bar
+        \\performs a task
         \\
-        \\OPTIONS:
-        \\  --one
+        \\Options:
+        \\  --output, -o <str>
+        \\    default is stdout
+        \\    Default: "-"
         \\
-        \\  --two {bar|baz}
+        \\  --format {json|csv}
+        \\    Required
         \\
-        \\  --three <str>
+        \\  --verbose, --quiet
         \\
-        \\  -f, --four <int>
+        \\Arguments:
+        \\  input: <str>
+        \\    Required
         \\
-        \\  --five <int>
-        \\    Default: null
-        \\
-        \\  -s, --six, --no-six
-        \\    Default: --no-six
-        \\
-        \\  -S, --seven
-        \\    description for
-        \\    argument seven
-        \\
-        \\  -e, --eight
-        \\
-        \\  --unspecified <str>
-        \\    Default: "unspecified"
-        \\
-        \\  -a, --accumulator <str>, --reset-accumulator
-        \\
-        \\ARGS:
-        \\  one: <int>
-        \\
-        \\  two: {bar|baz}
-        \\
-        \\  three: <str>
-        \\    Default: null
-        \\
-        \\  ...accumulator
+        \\  additional-inputs...
         \\
         \\
-    , help_writer.written());
+    ,
+        help_writer.written(),
+    );
 }
 
 test getArgStrings {
@@ -1179,62 +1210,33 @@ test getArgStrings {
     defer arena.deinit();
 
     const Args = struct {
-        @"--one": bool = false,
-        @"--two": enum { bar, baz },
-        @"--three": []const u8,
-        @"--four": u64,
-        @"--five": ?u64 = null,
-        @"--six": bool = false,
-        @"--seven": bool = false,
-        @"--eight": bool = false,
-        @"--unspecified": []const u8 = "unspecified",
-        @"--accumulator": []const [:0]const u8 = &.{},
-        one: u32,
-        two: enum { bar, baz },
-        three: ?[]const u8 = null,
-        accumulator: []const []const u8 = &.{},
+        @"--output": [:0]const u8 = "-",
+        @"--format": enum { json, csv },
+        @"--verbose": bool = false,
+        input: []const u8,
+        @"additional-inputs": []const []const u8 = &.{},
     };
 
     const parsed: Args = .{
-        .@"--one" = true,
-        .@"--two" = .bar,
-        .@"--three" = "foo",
-        .@"--four" = 100,
-        .@"--five" = null,
-        .@"--six" = false,
-        .@"--seven" = false,
-        .@"--eight" = true,
-        .@"--unspecified" = "unspecified",
-        .@"--accumulator" = &.{ "a", "b", "c" },
-        .one = 10,
-        .two = .baz,
-        .three = "value",
-
-        .accumulator = &.{
-            "abc",
-            "def",
-            "ghi",
+        .@"--output" = "outfile",
+        .@"--format" = .json,
+        .@"--verbose" = false,
+        .input = "<input>",
+        .@"additional-inputs" = &.{
+            "additional input 1",
+            "additional input 2",
         },
     };
 
-    const arg_str = try getArgStrings(arena.allocator(), "test", parsed);
+    const arg_str = try getArgStrings(arena.allocator(), "exe", parsed);
     const expected_arg_str: []const []const u8 = &.{
-        "test",
-        "--one",
-        "--two=bar",
-        "--three=foo",
-        "--four=100",
-        "--eight",
-        "--accumulator=a",
-        "--accumulator=b",
-        "--accumulator=c",
+        "exe",
+        "--output=outfile",
+        "--format=json",
         "--",
-        "10",
-        "baz",
-        "value",
-        "abc",
-        "def",
-        "ghi",
+        "<input>",
+        "additional input 1",
+        "additional input 2",
     };
 
     try testing.expectEqualDeep(expected_arg_str, arg_str);
