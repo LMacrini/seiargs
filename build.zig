@@ -4,14 +4,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const lib = b.addModule("seiargs", .{
+    const mod = b.addModule("seiargs", .{
         .target = target,
         .optimize = optimize,
         .root_source_file = b.path("root.zig"),
     });
 
     const tests = b.addTest(.{
-        .root_module = lib,
+        .root_module = mod,
     });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run the tests");
@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) void {
 
     const docs_obj = b.addObject(.{
         .name = "seiargs-docs",
-        .root_module = lib,
+        .root_module = mod,
     });
     const docs = docs_obj.getEmittedDocs();
 
